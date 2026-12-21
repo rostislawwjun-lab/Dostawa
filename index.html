@@ -40,7 +40,7 @@
       border: 0;
       color: var(--muted);
       font-weight: 700;
-      font-size: 14px;
+      font-size: 13px;
       cursor: pointer;
     }
     .tab.active {
@@ -161,7 +161,6 @@
   <script>
     const DB_ROOT = "https://dostawa-sync-default-rtdb.europe-west1.firebasedatabase.app/dostawa";
     const TABS = ["W1", "W2", "SO COFFEE", "Costa"];
-    const SOURCE_TABS = ["W1", "W2", "Costa"];
     const ITEMS = [
       "Mleko zwykłe (karton)",
       "Mleko bez laktozy (karton)",
@@ -283,16 +282,20 @@
       "Сироп карамельный"
     ];
 
-    const STORAGE_KEY = "dostawa_full_v1";
+    const STORAGE_KEY = "dostawa_full_v3";
     let state = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null") || {
       activeTab: "W1",
       onlySelected: false,
-      data: Object.fromEntries(SOURCE_TABS.map(t => [t, {}]))
+      data: Object.fromEntries(TABS.map(t => [t, {}]))
     };
 
-    const pendingWrites = new Map(); // "W1/0" -> { value, timer }
+    const pendingWrites = new Map();
     let stream = null;
     let reconnectTimer = null;
+
+    function tabKey(tab) {
+      return encodeURIComponent(tab);
+    }
 
     function setSyncStatus(live, text) {
       const el = document.getElementById("syncStatus");
@@ -315,7 +318,7 @@
 
     function normalizeData(raw) {
       const clean = {};
-      SOURCE_TABS.forEach(t => {
+      TABS.forEach(t => {
         clean[t] = normalizeTabMap(raw?.[t]);
       });
       return clean;
@@ -328,15 +331,36 @@
     function applyPathUpdate(path, value) {
       const cleanPath = (path || "/").replace(/^\/+|\/+$/g, "");
       if (!cleanPath) {
-        state.data = normalizeData(value);
+        const remote = normalizeData(value);
+        TABS.forEach(tab => {
+          const merged = { ...(remote[tab] || {}) };
+          for (const [key, entry] of pendingWrites.entries()) {
+            const [pTab, pIdx] = key.split("/");
+            if (pTab === tab) {
+              if (entry.value <= 0) delete merged[pIdx];
+              else merged[pIdx] = entry.value;
+            }
+          }
+          state.data[tab] = merged;
+        });
       } else {
-        const parts = cleanPath.split("/");
-        if (parts.length === 1 && SOURCE_TABS.includes(parts[0])) {
-          state.data[parts[0]] = normalizeTabMap(value);
-        } else if (parts.length === 2 && SOURCE_TABS.includes(parts[0])) {
+        const parts = cleanPath.split("/").map(decodeURIComponent);
+        if (parts.length === 1 && TABS.includes(parts[0])) {
+          const tab = parts[0];
+          const merged = normalizeTabMap(value);
+          for (const [key, entry] of pendingWrites.entries()) {
+            const [pTab, pIdx] = key.split("/");
+            if (pTab === tab) {
+              if (entry.value <= 0) delete merged[pIdx];
+              else merged[pIdx] = entry.value;
+            }
+          }
+          state.data[tab] = merged;
+        } else if (parts.length === 2 && TABS.includes(parts[0])) {
           const tab = parts[0];
           const idx = Number(parts[1]);
           if (pendingWrites.has(`${tab}/${idx}`)) return;
+          if (!state.data[tab]) state.data[tab] = {};
           if (value === null || value === undefined || Number(value) <= 0) {
             delete state.data[tab][idx];
           } else {
@@ -358,7 +382,7 @@
         value,
         timer: setTimeout(async () => {
           try {
-            const url = `${DB_ROOT}/${tab}/${idx}.json`;
+            const url = `${DB_ROOT}/${tabKey(tab)}/${idx}.json`;
             const res = value <= 0
               ? await fetch(url, { method: "DELETE" })
               : await fetch(url, {
@@ -380,10 +404,16 @@
 
     async function clearTabRemote(tab) {
       state.data[tab] = {};
+      for (const key of Array.from(pendingWrites.keys())) {
+        if (key.startsWith(`${tab}/`)) {
+          clearTimeout(pendingWrites.get(key)?.timer);
+          pendingWrites.delete(key);
+        }
+      }
       saveLocal();
       render();
       try {
-        const res = await fetch(`${DB_ROOT}/${tab}.json`, { method: "DELETE" });
+        const res = await fetch(`${DB_ROOT}/${tabKey(tab)}.json`, { method: "DELETE" });
         if (!res.ok) throw new Error("HTTP " + res.status);
         setSyncStatus(true, "онлайн");
       } catch {
@@ -395,8 +425,7 @@
       if (stream) stream.close();
       if (reconnectTimer) clearTimeout(reconnectTimer);
 
-      const url = `${DB_ROOT}.json`;
-      stream = new EventSource(url);
+      stream = new EventSource(`${DB_ROOT}.json`);
 
       stream.addEventListener("put", (e) => {
         setSyncStatus(true, "онлайн");
@@ -427,13 +456,6 @@
     }
 
     function getTabQtyMap(tab) {
-      if (tab === "SO COFFEE") {
-        const sum = {};
-        ITEMS.forEach((_, idx) => {
-          sum[idx] = SOURCE_TABS.reduce((acc, t) => acc + (state.data[t]?.[idx] || 0), 0);
-        });
-        return sum;
-      }
       return state.data[tab] || {};
     }
 
@@ -456,7 +478,6 @@
 
       const listEl = document.getElementById("list");
       listEl.innerHTML = "";
-      const isSummary = state.activeTab === "SO COFFEE";
 
       ITEMS.forEach((name, idx) => {
         const qty = map[idx] || 0;
@@ -474,10 +495,11 @@
 
         const minus = document.createElement("button");
         minus.textContent = "−";
-        minus.disabled = isSummary || qty === 0;
+        minus.disabled = qty === 0;
         minus.onclick = () => {
           const tab = state.activeTab;
-          const next = Math.max(0, (state.data[tab]?.[idx] || 0) - 1);
+          if (!state.data[tab]) state.data[tab] = {};
+          const next = Math.max(0, (state.data[tab][idx] || 0) - 1);
           if (next === 0) delete state.data[tab][idx];
           else state.data[tab][idx] = next;
           render();
@@ -490,10 +512,10 @@
 
         const plus = document.createElement("button");
         plus.textContent = "+";
-        plus.disabled = isSummary;
         plus.onclick = () => {
           const tab = state.activeTab;
-          const next = (state.data[tab]?.[idx] || 0) + 1;
+          if (!state.data[tab]) state.data[tab] = {};
+          const next = (state.data[tab][idx] || 0) + 1;
           state.data[tab][idx] = next;
           render();
           scheduleWrite(tab, idx, next);
@@ -512,11 +534,7 @@
     };
 
     document.getElementById("clearBtn").onclick = () => {
-      if (state.activeTab === "SO COFFEE") {
-        alert("Вкладка «SO COFFEE» считает сумму автоматически — сбрасывайте W1, W2 или Costa.");
-        return;
-      }
-      if (confirm(`Обнулить вкладку ${state.activeTab}?`)) {
+      if (confirm(`Обнулить заявку для ${state.activeTab}?`)) {
         clearTabRemote(state.activeTab);
       }
     };
